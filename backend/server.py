@@ -1,0 +1,705 @@
+from fastapi import FastAPI, APIRouter
+from dotenv import load_dotenv
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+import os
+import logging
+from pathlib import Path
+from pydantic import BaseModel, Field
+from typing import List, Optional
+import uuid
+from datetime import datetime
+import httpx
+import feedparser
+import re
+import asyncio
+
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+# MongoDB connection
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+# Create the main app without a prefix
+app = FastAPI()
+
+# Create a router with the /api prefix
+api_router = APIRouter(prefix="/api")
+
+
+# Define Models
+class StatusCheck(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    client_name: str
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
+
+class StatusCheckCreate(BaseModel):
+    client_name: str
+
+class FlightDeal(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    source: str  # 'secretflying', 'fly4free', etc.
+    title: str
+    origin: Optional[str] = None
+    destination: Optional[str] = None
+    price: Optional[float] = None
+    currency: str = "EUR"
+    url: str
+    published_at: Optional[datetime] = None
+    fetched_at: datetime = Field(default_factory=datetime.utcnow)
+    is_error_fare: bool = False
+    tags: List[str] = []
+
+class UserAlert(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    title: str
+    message: str
+    deal_id: Optional[str] = None
+    read: bool = False
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+class AlertPreference(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    max_price: Optional[float] = None
+    preferred_destinations: List[str] = []
+    preferred_regions: List[str] = []
+    origin_iata: Optional[str] = None
+    mood: Optional[str] = None
+    active: bool = True
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+# ==================== RSS DEAL AGGREGATOR ====================
+
+RSS_FEEDS = [
+    {
+        "name": "secretflying",
+        "url": "https://www.secretflying.com/feed/",
+        "is_error_fare": True,
+    },
+    {
+        "name": "fly4free",
+        "url": "https://www.fly4free.com/feed/",
+        "is_error_fare": False,
+    },
+    {
+        "name": "theflightdeal",
+        "url": "https://www.theflightdeal.com/feed/",
+        "is_error_fare": True,
+    },
+    {
+        "name": "holidaypirates",
+        "url": "https://www.holidaypirates.com/feed",
+        "is_error_fare": False,
+    },
+]
+
+
+def parse_price_from_text(text: str) -> Optional[float]:
+    """Extract price from title/description text"""
+    patterns = [
+        r'[\$\€\£](\d+[\.,]?\d*)',
+        r'(\d+[\.,]?\d*)\s*(?:EUR|USD|GBP|€|\$|£)',
+        r'from\s+(\d+[\.,]?\d*)',
+        r'desde\s+(\d+[\.,]?\d*)',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            price_str = match.group(1).replace(',', '.')
+            try:
+                return float(price_str)
+            except ValueError:
+                continue
+    return None
+
+
+def extract_cities_from_title(title: str) -> tuple:
+    """Try to extract origin and destination from deal title"""
+    # Common patterns: "City to City", "City → City", "City - City"
+    patterns = [
+        r'(?:from\s+)?(\w[\w\s]*?)\s+(?:to|→|->|–)\s+(\w[\w\s]*?)(?:\s+(?:from|for|just|only|\$|€|£|\d))',
+        r'(\w[\w\s]*?)\s+(?:to|→|->|–)\s+(\w[\w\s]*)',
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, title, re.IGNORECASE)
+        if match:
+            return match.group(1).strip(), match.group(2).strip()
+    return None, None
+
+
+async def fetch_rss_feed(feed_config: dict) -> List[dict]:
+    """Fetch and parse a single RSS feed using feedparser"""
+    deals = []
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as http_client:
+            headers = {
+                "User-Agent": "Mozilla/5.0 (compatible; WanderBot/1.0)",
+                "Accept": "application/rss+xml, application/xml, text/xml",
+            }
+            response = await http_client.get(feed_config["url"], headers=headers)
+            
+            if response.status_code != 200:
+                logger.warning(f"RSS feed {feed_config['name']} returned status {response.status_code}")
+                return deals
+
+            content = response.text
+            
+            # Skip if HTML
+            if '<html' in content[:500].lower() and '<?xml' not in content[:100]:
+                logger.warning(f"RSS {feed_config['name']}: Received HTML, skipping.")
+                return deals
+
+            # Use feedparser for robust RSS/Atom parsing
+            feed = feedparser.parse(content)
+            entries = feed.entries
+            logger.info(f"RSS {feed_config['name']}: feedparser found {len(entries)} entries")
+            
+            for entry in entries[:20]:
+                try:
+                    title = getattr(entry, 'title', '') or ''
+                    link = getattr(entry, 'link', '') or ''
+                    description = getattr(entry, 'summary', '') or getattr(entry, 'description', '') or ''
+                    
+                    if not title:
+                        continue
+
+                    price = parse_price_from_text(title) or parse_price_from_text(description)
+                    origin, destination = extract_cities_from_title(title)
+
+                    tags = []
+                    title_lower = title.lower()
+                    if any(w in title_lower for w in ['error', 'mistake', 'glitch']):
+                        tags.append('error_fare')
+                    if any(w in title_lower for w in ['business', 'first class', 'premium']):
+                        tags.append('premium')
+                    if price and price < 100:
+                        tags.append('budget')
+                    if any(w in title_lower for w in ['round', 'roundtrip', 'ida y vuelta']):
+                        tags.append('roundtrip')
+
+                    published_at = None
+                    if hasattr(entry, 'published_parsed') and entry.published_parsed:
+                        try:
+                            import time
+                            published_at = datetime.fromtimestamp(time.mktime(entry.published_parsed))
+                        except Exception:
+                            pass
+
+                    # Extract image from description/content
+                    image_url = None
+                    content_text = ''
+                    if hasattr(entry, 'content') and entry.content:
+                        content_text = entry.content[0].get('value', '')
+                    elif description:
+                        content_text = description
+                    
+                    img_match = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', content_text)
+                    if img_match:
+                        image_url = img_match.group(1)
+
+                    deal = {
+                        "id": str(uuid.uuid4()),
+                        "source": feed_config["name"],
+                        "title": title[:300],
+                        "origin": origin,
+                        "destination": destination,
+                        "price": price,
+                        "currency": "EUR",
+                        "url": link,
+                        "image_url": image_url,
+                        "published_at": published_at,
+                        "fetched_at": datetime.utcnow(),
+                        "is_error_fare": feed_config.get("is_error_fare", False) or 'error_fare' in tags,
+                        "tags": tags,
+                    }
+                    deals.append(deal)
+                except Exception as item_err:
+                    logger.warning(f"RSS {feed_config['name']}: Error parsing entry: {item_err}")
+                    continue
+
+    except Exception as e:
+        logger.error(f"Error fetching RSS feed {feed_config['name']}: {e}")
+    
+    return deals
+
+
+async def refresh_all_feeds():
+    """Fetch all RSS feeds in parallel and store in MongoDB"""
+    all_deals = []
+    tasks = [fetch_rss_feed(feed) for feed in RSS_FEEDS]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    
+    for i, result in enumerate(results):
+        if isinstance(result, list):
+            logger.info(f"Feed {RSS_FEEDS[i]['name']}: {len(result)} deals parsed")
+            all_deals.extend(result)
+        elif isinstance(result, Exception):
+            logger.error(f"Feed {RSS_FEEDS[i]['name']} error: {result}")
+        else:
+            logger.warning(f"Feed {RSS_FEEDS[i]['name']}: unexpected result type {type(result)}")
+    
+    logger.info(f"Total deals collected: {len(all_deals)}")
+    
+    if all_deals:
+        try:
+            # Clear old deals and insert new ones
+            await db.deals.delete_many({})
+            await db.deals.insert_many(all_deals)
+            logger.info(f"Stored {len(all_deals)} deals in MongoDB")
+        except Exception as e:
+            logger.error(f"MongoDB insert error: {e}")
+    
+    return all_deals
+
+
+async def match_deals_with_preferences():
+    """Match current deals with user preferences and create notifications"""
+    preferences = await db.alert_preferences.find({"active": True}).to_list(1000)
+    deals = await db.deals.find().sort("fetched_at", -1).to_list(200)
+    
+    notifications_created = 0
+    
+    for pref in preferences:
+        for deal in deals:
+            # Check if notification already exists for this deal+user
+            existing = await db.notifications.find_one({
+                "user_id": pref["user_id"],
+                "deal_id": deal["id"]
+            })
+            if existing:
+                continue
+            
+            matched = False
+            
+            # Match by price
+            if pref.get("max_price") and deal.get("price"):
+                if deal["price"] <= pref["max_price"]:
+                    matched = True
+            
+            # Match by destination
+            if pref.get("preferred_destinations") and deal.get("destination"):
+                dest_lower = deal["destination"].lower()
+                if any(d.lower() in dest_lower for d in pref["preferred_destinations"]):
+                    matched = True
+            
+            # Error fares are always interesting
+            if deal.get("is_error_fare") and deal.get("price") and deal["price"] < 200:
+                matched = True
+            
+            if matched:
+                notification = {
+                    "id": str(uuid.uuid4()),
+                    "user_id": pref["user_id"],
+                    "title": f"{'Error Fare!' if deal.get('is_error_fare') else 'Deal found!'} {deal.get('destination', 'Unknown')}",
+                    "message": deal["title"],
+                    "deal_id": deal["id"],
+                    "read": False,
+                    "created_at": datetime.utcnow(),
+                }
+                await db.notifications.insert_one(notification)
+                notifications_created += 1
+    
+    return notifications_created
+
+
+# ==================== API ROUTES ====================
+
+# Basic routes
+@api_router.get("/")
+async def root():
+    return {"message": "Wander API v2.0 - Global Smart Travel Search"}
+
+@api_router.post("/status", response_model=StatusCheck)
+async def create_status_check(input: StatusCheckCreate):
+    status_dict = input.dict()
+    status_obj = StatusCheck(**status_dict)
+    _ = await db.status_checks.insert_one(status_obj.dict())
+    return status_obj
+
+@api_router.get("/status", response_model=List[StatusCheck])
+async def get_status_checks():
+    status_checks = await db.status_checks.find().to_list(1000)
+    return [StatusCheck(**status_check) for status_check in status_checks]
+
+
+# ---- Deal Aggregator Routes ----
+
+@api_router.get("/deals")
+async def get_deals(limit: int = 50, error_fares_only: bool = False):
+    """Get cached flight deals from RSS feeds"""
+    query = {}
+    if error_fares_only:
+        query["is_error_fare"] = True
+    
+    deals = await db.deals.find(query).sort("fetched_at", -1).to_list(limit)
+    
+    # Convert ObjectId and datetime for JSON serialization
+    for deal in deals:
+        deal.pop("_id", None)
+        if deal.get("published_at"):
+            deal["published_at"] = deal["published_at"].isoformat()
+        if deal.get("fetched_at"):
+            deal["fetched_at"] = deal["fetched_at"].isoformat()
+    
+    return {"deals": deals, "count": len(deals)}
+
+
+@api_router.post("/deals/refresh")
+async def refresh_deals():
+    """Manually trigger RSS feed refresh"""
+    deals = await refresh_all_feeds()
+    # Also match with user preferences
+    notifications = await match_deals_with_preferences()
+    return {
+        "message": f"Refreshed {len(deals)} deals from {len(RSS_FEEDS)} sources",
+        "deals_count": len(deals),
+        "notifications_created": notifications,
+    }
+
+
+@api_router.get("/deals/error-fares")
+async def get_error_fares():
+    """Get only error fares / mistake fares"""
+    deals = await db.deals.find({"is_error_fare": True}).sort("fetched_at", -1).to_list(20)
+    for deal in deals:
+        deal.pop("_id", None)
+        if deal.get("published_at"):
+            deal["published_at"] = deal["published_at"].isoformat()
+        if deal.get("fetched_at"):
+            deal["fetched_at"] = deal["fetched_at"].isoformat()
+    return {"deals": deals, "count": len(deals)}
+
+
+# ---- Notification Routes ----
+
+@api_router.get("/notifications/{user_id}")
+async def get_notifications(user_id: str, unread_only: bool = False):
+    """Get notifications for a user"""
+    query = {"user_id": user_id}
+    if unread_only:
+        query["read"] = False
+    
+    notifications = await db.notifications.find(query).sort("created_at", -1).to_list(50)
+    unread_count = await db.notifications.count_documents({"user_id": user_id, "read": False})
+    
+    for n in notifications:
+        n.pop("_id", None)
+        if n.get("created_at"):
+            n["created_at"] = n["created_at"].isoformat()
+    
+    return {"notifications": notifications, "unread_count": unread_count}
+
+
+@api_router.post("/notifications/{notification_id}/read")
+async def mark_notification_read(notification_id: str):
+    """Mark a notification as read"""
+    result = await db.notifications.update_one(
+        {"id": notification_id},
+        {"$set": {"read": True}}
+    )
+    return {"success": result.modified_count > 0}
+
+
+@api_router.post("/notifications/{user_id}/read-all")
+async def mark_all_read(user_id: str):
+    """Mark all notifications as read for a user"""
+    result = await db.notifications.update_many(
+        {"user_id": user_id, "read": False},
+        {"$set": {"read": True}}
+    )
+    return {"marked_read": result.modified_count}
+
+
+# ---- Alert Preference Routes ----
+
+@api_router.post("/alerts/preferences")
+async def save_alert_preference(pref: AlertPreference):
+    """Save or update alert preferences for a user"""
+    # Upsert by user_id
+    await db.alert_preferences.update_one(
+        {"user_id": pref.user_id},
+        {"$set": pref.dict()},
+        upsert=True
+    )
+    return {"success": True, "preference": pref.dict()}
+
+
+@api_router.get("/alerts/preferences/{user_id}")
+async def get_alert_preference(user_id: str):
+    """Get alert preferences for a user"""
+    pref = await db.alert_preferences.find_one({"user_id": user_id})
+    if pref:
+        pref.pop("_id", None)
+        return pref
+    return {"user_id": user_id, "active": False}
+
+
+# ==================== ACCOMMODATION SEARCH (Booking.com) ====================
+
+RAPIDAPI_KEY = os.environ.get('RAPIDAPI_KEY', '')
+
+RAPIDAPI_HEADERS = {
+    'X-RapidAPI-Key': RAPIDAPI_KEY,
+    'Content-Type': 'application/json',
+}
+
+
+async def booking_search_dest_id(city: str) -> Optional[str]:
+    """Get Booking.com dest_id for a city"""
+    cache = await db.booking_dest_cache.find_one({"city": city.lower()})
+    if cache:
+        return cache["dest_id"]
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client_http:
+            r = await client_http.get(
+                'https://booking-com.p.rapidapi.com/v1/hotels/locations',
+                params={'name': city, 'locale': 'en-gb'},
+                headers={**RAPIDAPI_HEADERS, 'X-RapidAPI-Host': 'booking-com.p.rapidapi.com'},
+            )
+            data = r.json()
+            if isinstance(data, list) and data:
+                dest_id = data[0].get('dest_id')
+                # Cache it
+                await db.booking_dest_cache.update_one(
+                    {"city": city.lower()},
+                    {"$set": {"city": city.lower(), "dest_id": dest_id, "data": data[0]}},
+                    upsert=True
+                )
+                return dest_id
+    except Exception as e:
+        logger.error(f"Booking dest search error for {city}: {e}")
+    return None
+
+
+async def booking_search_hotels(
+    dest_id: str,
+    checkin: str,
+    checkout: str,
+    adults: int = 2,
+    currency: str = "EUR"
+) -> list:
+    """Search hotels on Booking.com and return categorized results"""
+    try:
+        async with httpx.AsyncClient(timeout=30) as client_http:
+            r = await client_http.get(
+                'https://booking-com.p.rapidapi.com/v1/hotels/search',
+                params={
+                    'dest_id': dest_id,
+                    'dest_type': 'city',
+                    'checkin_date': checkin,
+                    'checkout_date': checkout,
+                    'adults_number': str(adults),
+                    'room_number': '1',
+                    'order_by': 'price',
+                    'locale': 'en-gb',
+                    'currency': currency,
+                    'units': 'metric',
+                    'filter_by_currency': currency,
+                    'page_number': '0',
+                    'include_adjacency': 'true',
+                },
+                headers={**RAPIDAPI_HEADERS, 'X-RapidAPI-Host': 'booking-com.p.rapidapi.com'},
+            )
+            data = r.json()
+            return data.get('result', [])
+    except Exception as e:
+        logger.error(f"Booking hotel search error: {e}")
+        return []
+
+
+def categorize_accommodations(hotels: list, nights: int) -> dict:
+    """Pick 3 accommodation types: budget, mid-range, premium"""
+    if not hotels:
+        return {"budget": None, "midrange": None, "premium": None}
+
+    def format_hotel(h, category):
+        total = h.get('min_total_price') or h.get('composite_price_breakdown', {}).get('gross_amount', {}).get('value', 0)
+        per_night = round(float(total) / max(nights, 1), 2) if total else 0
+        photo = h.get('max_photo_url', h.get('main_photo_url', ''))
+        return {
+            "category": category,
+            "name": h.get('hotel_name', 'Unknown'),
+            "stars": h.get('class', 0),
+            "review_score": h.get('review_score', 0),
+            "review_word": h.get('review_score_word', ''),
+            "total_price": round(float(total), 2) if total else 0,
+            "price_per_night": per_night,
+            "currency": h.get('currency_code', 'EUR'),
+            "photo_url": photo,
+            "address": h.get('address', ''),
+            "distance_to_center": h.get('distance_to_cc', ''),
+            "booking_url": h.get('url', ''),
+            "accommodation_type": h.get('accommodation_type_name', 'Hotel'),
+        }
+
+    sorted_hotels = sorted(hotels, key=lambda x: float(x.get('min_total_price', 9999) or 9999))
+
+    budget = None
+    midrange = None
+    premium = None
+
+    for h in sorted_hotels:
+        stars = float(h.get('class', 0) or 0)
+        price = float(h.get('min_total_price', 0) or 0)
+        review = float(h.get('review_score', 0) or 0)
+
+        if not budget and price > 0:
+            budget = format_hotel(h, 'budget')
+        elif not midrange and (stars >= 3 or review >= 7.5) and price > 0:
+            midrange = format_hotel(h, 'midrange')
+        elif not premium and (stars >= 4 or review >= 8.5) and price > 0:
+            premium = format_hotel(h, 'premium')
+
+        if budget and midrange and premium:
+            break
+
+    # Fallbacks
+    if not midrange and len(sorted_hotels) > 1:
+        midrange = format_hotel(sorted_hotels[len(sorted_hotels) // 3], 'midrange')
+    if not premium and len(sorted_hotels) > 2:
+        premium = format_hotel(sorted_hotels[-1], 'premium')
+
+    return {"budget": budget, "midrange": midrange, "premium": premium}
+
+
+@api_router.get("/accommodations/search")
+async def search_accommodations(
+    city: str,
+    checkin: str,
+    checkout: str,
+    adults: int = 2,
+    currency: str = "EUR"
+):
+    """Search 3 accommodation options for a city (budget, mid-range, premium)"""
+    # Calculate nights
+    from datetime import date
+    try:
+        d1 = date.fromisoformat(checkin)
+        d2 = date.fromisoformat(checkout)
+        nights = (d2 - d1).days
+    except Exception:
+        nights = 7
+
+    # Get destination ID
+    dest_id = await booking_search_dest_id(city)
+    if not dest_id:
+        return {"city": city, "accommodations": None, "error": "City not found on Booking.com"}
+
+    # Search hotels
+    hotels = await booking_search_hotels(dest_id, checkin, checkout, adults, currency)
+    if not hotels:
+        return {"city": city, "accommodations": None, "error": "No hotels found"}
+
+    # Categorize into 3 types
+    accommodations = categorize_accommodations(hotels, nights)
+
+    return {
+        "city": city,
+        "checkin": checkin,
+        "checkout": checkout,
+        "nights": nights,
+        "total_results": len(hotels),
+        "accommodations": accommodations,
+    }
+
+
+# ==================== CURRENCY CONVERSION ====================
+
+@api_router.get("/currency/rates")
+async def get_exchange_rates(base: str = "EUR", targets: str = "USD,GBP,MXN,BRL,COP,ARS,CLP,PEN"):
+    """Get exchange rates from a base currency to targets"""
+    # Check cache (refresh every hour)
+    cache_key = f"rates_{base}_{targets}"
+    cached = await db.currency_cache.find_one({"key": cache_key})
+    if cached:
+        cache_age = (datetime.utcnow() - cached["updated_at"]).total_seconds()
+        if cache_age < 3600:  # 1 hour cache
+            cached.pop("_id", None)
+            return cached["data"]
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client_http:
+            r = await client_http.get(
+                'https://currency-conversion-and-exchange-rates.p.rapidapi.com/latest',
+                params={'from': base, 'to': targets},
+                headers={**RAPIDAPI_HEADERS, 'X-RapidAPI-Host': 'currency-conversion-and-exchange-rates.p.rapidapi.com'},
+            )
+            data = r.json()
+
+            if data.get('success'):
+                result = {
+                    "base": base,
+                    "rates": data.get("rates", {}),
+                    "timestamp": data.get("timestamp"),
+                }
+                # Cache
+                await db.currency_cache.update_one(
+                    {"key": cache_key},
+                    {"$set": {"key": cache_key, "data": result, "updated_at": datetime.utcnow()}},
+                    upsert=True
+                )
+                return result
+            return {"error": "Failed to fetch rates", "raw": data}
+    except Exception as e:
+        logger.error(f"Currency API error: {e}")
+        return {"error": str(e)}
+
+
+@api_router.get("/currency/convert")
+async def convert_currency(amount: float, from_currency: str = "EUR", to_currency: str = "USD"):
+    """Convert a specific amount between currencies"""
+    try:
+        async with httpx.AsyncClient(timeout=15) as client_http:
+            r = await client_http.get(
+                'https://currency-conversion-and-exchange-rates.p.rapidapi.com/convert',
+                params={'from': from_currency, 'to': to_currency, 'amount': str(amount)},
+                headers={**RAPIDAPI_HEADERS, 'X-RapidAPI-Host': 'currency-conversion-and-exchange-rates.p.rapidapi.com'},
+            )
+            data = r.json()
+            if data.get('success'):
+                return {
+                    "from": from_currency,
+                    "to": to_currency,
+                    "amount": amount,
+                    "result": data.get("result"),
+                    "rate": data.get("info", {}).get("rate"),
+                }
+            return {"error": "Conversion failed", "raw": data}
+    except Exception as e:
+        logger.error(f"Currency convert error: {e}")
+        return {"error": str(e)}
+
+# Include the router in the main app
+app.include_router(api_router)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=False,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+@app.on_event("shutdown")
+async def shutdown_db_client():
+    client.close()
+
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=False)
